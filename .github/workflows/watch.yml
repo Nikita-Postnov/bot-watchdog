@@ -2,7 +2,7 @@ name: watch
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # GitHub может запаздывать на 5–20 мин — это нормально
+    - cron: "3,13,23,33,43,53 * * * *"   # Не запускать в начале часа; точность не гарантирована
   workflow_dispatch:
     inputs:
       test_alert:
@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+
+      - name: Автоматические тесты без сетевых запросов
+        run: python3 -m unittest -v test_watch
 
       - name: Восстановить состояние
         uses: actions/cache/restore@v4
