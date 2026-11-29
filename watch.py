@@ -13,6 +13,9 @@
 import json
 import os
 import random
+import re
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -114,23 +117,85 @@ def update_incident(st, status, reasons, now, channels, send):
     return st
 
 
+def validate_watch_url(url):
+    """Return fixed diagnostic codes, never the URL or its secret."""
+    if not url:
+        return "URL_EMPTY"
+    if any(c in url for c in "[]()") or url.startswith(("'", '"')):
+        return "URL_MARKDOWN_OR_QUOTES"
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return "URL_WHITESPACE"
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme != "https" or not p.hostname:
+            return "URL_HTTPS_REQUIRED"
+        if p.username is not None or p.password is not None or p.fragment:
+            return "URL_UNEXPECTED_COMPONENT"
+        if p.port not in (None, 443):
+            return "URL_PORT"
+        if p.path != "/api/health/watch":
+            return "URL_PATH"
+        params = urllib.parse.parse_qs(p.query, strict_parsing=True, keep_blank_values=True)
+        if set(params) != {"key"} or len(params["key"]) != 1:
+            return "URL_KEY_PARAMETER"
+        if not re.fullmatch(r"[a-f0-9]{64}", params["key"][0]):
+            return "URL_KEY_FORMAT"
+    except ValueError:
+        return "URL_PARSE_ERROR"
+    return "URL_VALID"
+
+
+def probe_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return "HTTP_" + str(e.code)
+    if isinstance(e, urllib.error.URLError):
+        e = e.reason
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return "TLS_CERTIFICATE"
+    if isinstance(e, ssl.SSLError):
+        return "TLS_ERROR"
+    if isinstance(e, socket.gaierror):
+        return "DNS_ERROR"
+    if isinstance(e, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(e, ConnectionRefusedError):
+        return "CONNECTION_REFUSED"
+    if isinstance(e, ConnectionResetError):
+        return "CONNECTION_RESET"
+    if isinstance(e, json.JSONDecodeError):
+        return "RESPONSE_NOT_JSON"
+    if isinstance(e, UnicodeError):
+        return "RESPONSE_ENCODING"
+    if isinstance(e, ValueError):
+        return "REQUEST_VALUE_ERROR"
+    return "NETWORK_OR_RESPONSE_ERROR"
+
+
 def probe():
-    """(status, reasons): ok | fail | down. Две попытки — Funnel иногда моргает."""
-    last = ""
+    """(status, reasons): ok | fail | down. No raw URLs or exception messages."""
+    validation = validate_watch_url(WATCH_URL)
+    print("WATCH_URL_CHECK=" + validation, flush=True)
+    if validation != "URL_VALID":
+        return "down", ["ошибка настройки Watchdog (" + validation + ")"]
+    last = "UNKNOWN"
     for attempt in range(2):
         try:
             st, body = http(WATCH_URL, timeout=30)
             d = json.loads(body)
-            if d.get("ok"):
+            if not isinstance(d, dict) or type(d.get("ok")) is not bool:
+                last = "RESPONSE_SCHEMA"
+            elif d["ok"]:
+                print("WATCH_PROBE=HTTP_200_OK", flush=True)
                 return "ok", []
-            return "fail", [str(x) for x in d.get("fails", [])] or ["сервер сообщил о проблеме"]
-        except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}" + (" — неверный ключ или dashboard без эндпоинта" if e.code == 404 else "")
+            else:
+                print("WATCH_PROBE=HTTP_200_FAIL", flush=True)
+                return "fail", [str(x) for x in d.get("fails", [])] or ["сервер сообщил о проблеме"]
         except Exception as e:
-            last = type(e).__name__ + (f": {e.reason}" if hasattr(e, "reason") else "")
+            last = probe_error(e)
+        print(f"WATCH_PROBE_ATTEMPT={attempt + 1} RESULT={last}", flush=True)
         if attempt == 0:
             time.sleep(RETRY_GAP)
-    return "down", [f"сервер не отвечает ({last})"]
+    return "down", ["сервер не отвечает (" + last + ")"]
 
 
 def main():
