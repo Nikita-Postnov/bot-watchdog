@@ -37,28 +37,81 @@ def http(url, data=None, timeout=30):
         return r.status, r.read()
 
 
-def notify(text):
+def configured_channels():
+    return [name for name, enabled in (
+        ("TG", bool(TG_TOKEN and TG_CHAT)),
+        ("VK", bool(VK_TOKEN and VK_PEER)),
+    ) if enabled]
+
+
+def notify(text, channels=None):
     sent = []
-    if TG_TOKEN and TG_CHAT:
+    requested = configured_channels() if channels is None else channels
+    for channel in requested:
         try:
-            http(f"{TG_API}/bot{TG_TOKEN}/sendMessage", urllib.parse.urlencode(
-                {"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"}).encode())
-            sent.append("TG")
-        except Exception as e:
-            print("TG: не отправлено:", type(e).__name__)
-    if VK_TOKEN and VK_PEER:
-        try:
-            _, b = http(f"{VK_API}/messages.send", urllib.parse.urlencode(
-                {"peer_id": VK_PEER, "message": text, "random_id": random.randint(1, 2**31 - 1),
-                 "access_token": VK_TOKEN, "v": "5.199"}).encode())
-            if b"error" in b[:20]:
-                print("VK: ошибка API:", json.loads(b).get("error", {}).get("error_msg", "?"))
+            if channel == "TG" and TG_TOKEN and TG_CHAT:
+                status, body = http(f"{TG_API}/bot{TG_TOKEN}/sendMessage", urllib.parse.urlencode(
+                    {"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"}).encode())
+                ok = status == 200 and json.loads(body).get("ok") is True
+            elif channel == "VK" and VK_TOKEN and VK_PEER:
+                status, body = http(f"{VK_API}/messages.send", urllib.parse.urlencode(
+                    {"peer_id": VK_PEER, "message": text, "random_id": random.randint(1, 2**31 - 1),
+                     "access_token": VK_TOKEN, "v": "5.199"}).encode())
+                result = json.loads(body)
+                ok = status == 200 and "error" not in result and type(result.get("response")) is int and result["response"] > 0
             else:
-                sent.append("VK")
+                ok = False
+            if ok:
+                sent.append(channel)
+            else:
+                print(channel + ": API не подтвердил отправку")
         except Exception as e:
-            print("VK: не отправлено:", type(e).__name__)
-    print("уведомление ->", ", ".join(sent) or "НИКУДА (проверь секреты)")
+            print(channel + ": не отправлено:", type(e).__name__)
+    print("уведомление ->", ", ".join(sent) or "НИКУДА")
     return sent
+
+
+def update_incident(st, status, reasons, now, channels, send):
+    """Track confirmation separately for each channel and retry failed sends."""
+    # Existing caches lack delivery receipts. Preserve their reported incident
+    # for recovery, but allow a fresh confirmed alert on the next bad run.
+    if "channels" not in st:
+        st["channels"] = {
+            c: {"alerted": True, "since": st.get("since") or now}
+            for c in channels if st.get("alerted")
+        }
+    records = st["channels"]
+    st["bad_runs"] = 0 if status == "ok" else st.get("bad_runs", 0) + 1
+    if status == "ok":
+        st["since"] = None
+        for c in channels:
+            record = records.get(c, {})
+            if record.get("alerted"):
+                mins = max(0, (now - (record.get("since") or now)) // 60)
+                message = f"✅ Бот восстановился (с первого наблюдения сбоя ~{mins} мин)."
+                if c in send(message, [c]):
+                    records.pop(c, None)
+    else:
+        if not st.get("since"):
+            st["since"] = now
+        if st["bad_runs"] >= CONFIRM_RUNS:
+            key = status if status != "fail" else "fail:" + "|".join(sorted(reasons))
+            for c in channels:
+                record = records.get(c, {})
+                changed = key != record.get("last_key")
+                stale = now - record.get("last_alert", 0) >= REMIND_EVERY
+                if not record.get("alerted") or changed or stale:
+                    head = "🚨 Сервер бота недоступен" if status == "down" else "🚨 Проблема с ботом"
+                    if record.get("alerted") and not changed:
+                        head += " — всё ещё не починено"
+                    message = head + ":\n• " + "\n• ".join(reasons[:8]) + "\n\n(внешний сторож GitHub; интервалы могут отличаться от расписания)"
+                    if c in send(message, [c]):
+                        records[c] = {"alerted": True, "last_alert": now, "last_key": key,
+                                      "since": record.get("since") or st["since"]}
+    # Legacy keys are no longer authoritative.
+    for name in ("alerted", "last_key", "last_alert"):
+        st.pop(name, None)
+    return st
 
 
 def probe():
@@ -90,34 +143,18 @@ def main():
         st = {}
     now = int(time.time())
 
+    channels = configured_channels()
+    test_failed = False
     if E("TEST_ALERT") == "1":
-        notify("🧪 Тест внешнего сторожа: если ты это читаешь — тревоги дойдут, даже если сервер умрёт.")
+        sent = notify("🧪 Тест внешнего сторожа: если ты это читаешь — тревоги дойдут, даже если сервер умрёт.")
+        test_failed = set(sent) != {"TG", "VK"}
 
     status, reasons = probe()
-    key = status if status != "fail" else "fail:" + "|".join(sorted(reasons))
-    st["bad_runs"] = 0 if status == "ok" else st.get("bad_runs", 0) + 1
-    print(f"статус: {status}, подряд плохих: {st['bad_runs']}")  # без деталей: логи публичные
-
-    if status == "ok":
-        if st.get("alerted"):
-            down_min = (now - st.get("since", now)) // 60
-            notify(f"✅ Бот восстановился (проблема длилась ~{down_min} мин).")
-        st.update(alerted=False, last_key="ok", since=None)
-    elif st["bad_runs"] >= CONFIRM_RUNS:
-        changed = key != st.get("last_key")
-        stale = now - st.get("last_alert", 0) >= REMIND_EVERY
-        if not st.get("alerted") or changed or stale:
-            head = "🚨 Сервер бота недоступен" if status == "down" else "🚨 Проблема с ботом"
-            if st.get("alerted") and not changed:
-                head += " — всё ещё не починено"
-            notify(head + ":\n• " + "\n• ".join(reasons[:8]) +
-                   "\n\n(внешний сторож GitHub, проверка раз в ~10 мин)")
-            st.update(alerted=True, last_alert=now, last_key=key)
-        if not st.get("since"):
-            st["since"] = now - 600 * (st["bad_runs"] - 1)
+    update_incident(st, status, reasons, now, channels, notify)
+    print(f"статус: {status}, подряд плохих: {st['bad_runs']}")
     os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
     json.dump(st, open(STATE, "w", encoding="utf-8"))
-    return 0
+    return 1 if test_failed or not channels else 0
 
 
 if __name__ == "__main__":
